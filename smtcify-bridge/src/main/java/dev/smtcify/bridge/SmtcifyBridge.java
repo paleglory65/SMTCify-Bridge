@@ -257,8 +257,8 @@ public final class SmtcifyBridge implements ClientModInitializer {
                     new URL(STATUS_URL).openConnection();
 
             connection.setRequestMethod("GET");
-            connection.setConnectTimeout(500);
-            connection.setReadTimeout(500);
+            connection.setConnectTimeout(1500);
+            connection.setReadTimeout(3000);
             connection.setUseCaches(false);
 
             if (connection.getResponseCode() != 200) {

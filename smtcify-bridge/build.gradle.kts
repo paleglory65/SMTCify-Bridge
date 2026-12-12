@@ -39,7 +39,11 @@ val helperExecutable =
 
 val publishSmtcifyWindowsHelper =
     tasks.register<Exec>("publishSmtcifyWindowsHelper") {
-        inputs.file(windowsProject)
+        inputs.files(
+            project.fileTree(windowsProject.parentFile) {
+                exclude("bin/**", "obj/**", ".vs/**", "**/*.bak")
+            }
+        )
         outputs.file(helperExecutable)
 
         commandLine(

@@ -5,6 +5,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
 using Windows.Media.Control;
 using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
@@ -16,6 +18,7 @@ internal static class Program
     private static readonly TimeSpan ReadLimit = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan HangLimit = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan StaleLimit = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan CoverLimit = TimeSpan.FromSeconds(4);
     private const long SlowReadMs = 500;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -227,6 +230,40 @@ internal static class Program
 
                 await WriteJsonAsync(response,
                     result.Success ? 200 : 400, result);
+                return;
+            }
+
+            if (path == "/cover")
+            {
+                if (request.HttpMethod != "GET")
+                {
+                    responseStarted = true;
+                    await WriteJsonAsync(response, 405,
+                        new { error = "method_not_allowed" });
+                    return;
+                }
+
+                int size = 128;
+
+                if (int.TryParse(request.QueryString["size"], out int requested))
+                    size = Math.Clamp(requested, 32, 256);
+
+                byte[]? cover = await GetCoverAsync(size);
+
+                if (cover is null)
+                {
+                    responseStarted = true;
+                    await WriteJsonAsync(response, 404,
+                        new { error = "no_cover" });
+                    return;
+                }
+
+                responseStarted = true;
+                response.StatusCode = 200;
+                response.ContentType = "image/png";
+                response.ContentLength64 = cover.Length;
+                await response.OutputStream.WriteAsync(cover);
+                response.Close();
                 return;
             }
 
@@ -644,6 +681,99 @@ internal static class Program
         return new(success.Value, success.Value
             ? "Comando enviado."
             : "La sesión no aceptó el comando.");
+    }
+
+    // Carátula de la sesión actual como PNG cuadrado de size x size.
+    // Se lee aparte de /status para no alargar las lecturas de estado.
+    private static async Task<byte[]?> GetCoverAsync(int size)
+    {
+        try
+        {
+            var manager = _manager;
+
+            if (manager is null)
+                return null;
+
+            return await WithTimeout(
+                Task.Run(() => ReadCoverAsync(manager, size)), CoverLimit);
+        }
+        catch (Exception ex)
+        {
+            Log($"No se pudo leer la carátula: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static async Task<byte[]?> ReadCoverAsync(
+        GlobalSystemMediaTransportControlsSessionManager manager, int size)
+    {
+        var session = SelectSession(manager, 0, updateSharedState: false);
+
+        if (session is null)
+            return null;
+
+        var media = await session.TryGetMediaPropertiesAsync();
+        var thumbnail = media.Thumbnail;
+
+        if (thumbnail is null)
+            return null;
+
+        using var source = await thumbnail.OpenReadAsync();
+        var decoder = await BitmapDecoder.CreateAsync(source);
+
+        uint width = decoder.PixelWidth;
+        uint height = decoder.PixelHeight;
+
+        if (width == 0 || height == 0)
+            return null;
+
+        // Se escala para que el lado menor mida size y se recorta al centro.
+        uint side = (uint)size;
+        double scale = (double)side / Math.Min(width, height);
+        uint scaledWidth = Math.Max(side, (uint)Math.Round(width * scale));
+        uint scaledHeight = Math.Max(side, (uint)Math.Round(height * scale));
+
+        var transform = new BitmapTransform
+        {
+            ScaledWidth = scaledWidth,
+            ScaledHeight = scaledHeight,
+            InterpolationMode = BitmapInterpolationMode.Fant,
+            Bounds = new BitmapBounds
+            {
+                X = (scaledWidth - side) / 2,
+                Y = (scaledHeight - side) / 2,
+                Width = side,
+                Height = side
+            }
+        };
+
+        var pixels = await decoder.GetPixelDataAsync(
+            BitmapPixelFormat.Bgra8,
+            BitmapAlphaMode.Straight,
+            transform,
+            ExifOrientationMode.IgnoreExifOrientation,
+            ColorManagementMode.DoNotColorManage);
+
+        byte[] raw = pixels.DetachPixelData();
+
+        using var output = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(
+            BitmapEncoder.PngEncoderId, output);
+
+        encoder.SetPixelData(
+            BitmapPixelFormat.Bgra8,
+            BitmapAlphaMode.Straight,
+            side, side, 96, 96, raw);
+
+        await encoder.FlushAsync();
+
+        byte[] png = new byte[output.Size];
+
+        using var reader = new DataReader(output.GetInputStreamAt(0));
+        await reader.LoadAsync((uint)output.Size);
+        reader.ReadBytes(png);
+
+        return png;
     }
 
     private static async Task WriteJsonAsync(

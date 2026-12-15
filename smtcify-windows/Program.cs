@@ -248,7 +248,18 @@ internal static class Program
                 if (int.TryParse(request.QueryString["size"], out int requested))
                     size = Math.Clamp(requested, 32, 256);
 
-                byte[]? cover = await GetCoverAsync(size);
+                string? title = request.QueryString["title"];
+                CoverResult result = await GetCoverAsync(size, title);
+
+                if (result.Stale)
+                {
+                    responseStarted = true;
+                    await WriteJsonAsync(response, 409,
+                        new { error = "stale_cover" });
+                    return;
+                }
+
+                byte[]? cover = result.Png;
 
                 if (cover is null)
                 {
@@ -685,38 +696,50 @@ internal static class Program
 
     // Carátula de la sesión actual como PNG cuadrado de size x size.
     // Se lee aparte de /status para no alargar las lecturas de estado.
-    private static async Task<byte[]?> GetCoverAsync(int size)
+    private sealed record CoverResult(byte[]? Png, bool Stale = false);
+
+    private static async Task<CoverResult> GetCoverAsync(int size, string? title)
     {
         try
         {
             var manager = _manager;
 
             if (manager is null)
-                return null;
+                return new CoverResult(null);
 
             return await WithTimeout(
-                Task.Run(() => ReadCoverAsync(manager, size)), CoverLimit);
+                Task.Run(() => ReadCoverAsync(manager, size, title)),
+                CoverLimit);
         }
         catch (Exception ex)
         {
             Log($"No se pudo leer la carátula: {ex.Message}");
-            return null;
+            return new CoverResult(null);
         }
     }
 
-    private static async Task<byte[]?> ReadCoverAsync(
-        GlobalSystemMediaTransportControlsSessionManager manager, int size)
+    private static async Task<CoverResult> ReadCoverAsync(
+        GlobalSystemMediaTransportControlsSessionManager manager,
+        int size, string? expectedTitle)
     {
         var session = SelectSession(manager, 0, updateSharedState: false);
 
         if (session is null)
-            return null;
+            return new CoverResult(null);
 
         var media = await session.TryGetMediaPropertiesAsync();
+
+        // Windows a veces cambia el titulo antes que la miniatura: si no
+        // coincide con la cancion que pide el mod, la caratula es la vieja.
+        if (!string.IsNullOrWhiteSpace(expectedTitle) &&
+            !string.Equals(media.Title?.Trim(), expectedTitle.Trim(),
+                StringComparison.OrdinalIgnoreCase))
+            return new CoverResult(null, true);
+
         var thumbnail = media.Thumbnail;
 
         if (thumbnail is null)
-            return null;
+            return new CoverResult(null);
 
         using var source = await thumbnail.OpenReadAsync();
         var decoder = await BitmapDecoder.CreateAsync(source);
@@ -725,7 +748,7 @@ internal static class Program
         uint height = decoder.PixelHeight;
 
         if (width == 0 || height == 0)
-            return null;
+            return new CoverResult(null);
 
         // Se escala para que el lado menor mida size y se recorta al centro.
         uint side = (uint)size;
@@ -773,7 +796,7 @@ internal static class Program
         await reader.LoadAsync((uint)output.Size);
         reader.ReadBytes(png);
 
-        return png;
+        return new CoverResult(png);
     }
 
     private static async Task WriteJsonAsync(
